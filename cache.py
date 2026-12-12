@@ -1,4 +1,4 @@
-"""一次推理请求的历史状态。各层按需分配，设备和精度跟随输入张量。"""
+"""单次生成或多轮会话的历史状态。各层按需分配，设备和精度跟随输入张量。"""
 
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -97,7 +97,7 @@ _CachePoint = tuple[int, int | None, Tensor | None, dict[int, tuple], dict[int, 
 
 @dataclass
 class Qwen4Cache:
-    """单次请求独占，每层按层号保存状态。seq_len 只计入已送进模型的 token。"""
+    """每个请求或会话独占，每层按层号保存状态。seq_len 只计入已送进模型的 token。"""
 
     seq_len: int = 0
     batch_size: int | None = None

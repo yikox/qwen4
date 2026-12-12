@@ -82,7 +82,9 @@ def check_headers(files: dict[str, Path], shapes: dict[str, tuple[int, ...]]) ->
     missing = shapes.keys() - files.keys()
     extra = files.keys() - shapes.keys()
     if missing or extra:
-        raise ValueError(f"缺少模型张量 {sorted(missing)[:5]}，未声明的张量 {sorted(extra)[:5]}")
+        raise ValueError(
+            f"权重与自研模型的参数名不匹配，缺少模型张量 {sorted(missing)[:5]}，未声明的张量 {sorted(extra)[:5]}"
+        )
     grouped = {}
     for key, path in files.items():
         grouped.setdefault(path, set()).add(key)

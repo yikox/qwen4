@@ -7,12 +7,13 @@ from time import perf_counter
 
 import torch
 
+from .chat import ChatSession
 from .checkpoint import load_checkpoint
 from .config import Qwen4Config, Qwen4MoeConfig
 from .model.causal_lm import Qwen4ForCausalLM
 from .model.conditional_generation import Qwen4MoeForConditionalGeneration
 from .runtime import GenerationStats, Qwen4Runtime
-from .tokenizer import DemoTokenizer, load_tokenizer
+from .tokenizer import ByteTokenizer, DemoTokenizer, load_tokenizer
 
 
 def _runtime(args):
@@ -20,13 +21,19 @@ def _runtime(args):
         tokenizer = load_tokenizer(args.model_dir)
         model = load_checkpoint(args.model_dir, device=args.device, require_weights=True)
         return Qwen4Runtime(model, tokenizer)
-    tokenizer = DemoTokenizer("你好，世界！今天的天气怎么样？" + args.prompt)
+    if args.chat:
+        tokenizer = ByteTokenizer()
+    else:
+        tokenizer = DemoTokenizer("你好，世界！今天的天气怎么样？" + args.prompt)
     if args.image is None:
         model = Qwen4ForCausalLM(Qwen4Config(vocab_size=tokenizer.vocab_size), device=args.device)
     else:
         cfg = Qwen4MoeConfig.for_demo(tokenizer.vocab_size)
         model = Qwen4MoeForConditionalGeneration(cfg, device=args.device)
-    print("字符级演示使用随机权重，输出仅用于验证生成流程。")
+    if args.chat:
+        print("随机权重演示，仅展示生成的 token ID 和复用的缓存长度。")
+    else:
+        print("随机权重演示，输出仅用于验证生成流程。")
     return Qwen4Runtime(model, tokenizer)
 
 
@@ -85,6 +92,60 @@ def _inspect(args):
     print(f"总参数量 {sum(p.numel() for p in model.parameters()):,}")
 
 
+def _safe_terminal_text(text: str) -> str:
+    """保留换行和制表符，避免模型输出触发终端控制序列。"""
+    return "".join(char if char.isprintable() or char in "\n\t" else "�" for char in text)
+
+
+def _chat_loop(session: ChatSession, *, max_new_tokens: int, use_mtp: bool) -> None:
+    print("输入 /reset 重置会话，/exit 退出。")
+    while True:
+        try:
+            text = input("你> ")
+        except (EOFError, KeyboardInterrupt):
+            print("")
+            return
+        command = text.strip()
+        if command == "/exit":
+            return
+        if command == "/reset":
+            session.reset()
+            print("会话已重置。")
+            continue
+        if not command:
+            continue
+        try:
+            answer = session.chat(text, max_new_tokens=max_new_tokens, use_mtp=use_mtp)
+        except KeyboardInterrupt:
+            print("")
+            return
+        except ValueError as exc:
+            print(f"输入无法处理：{exc}")
+            continue
+        if isinstance(session.runtime.tokenizer, ByteTokenizer):
+            print(f"助手> {list(session.last_reply_ids)} （本轮复用 {session.reused_tokens} 个 token）")
+        else:
+            print(f"助手> {_safe_terminal_text(answer)}")
+
+
+def _validate_args(parser, args) -> None:
+    if args.chat:
+        if args.prompt is not None:
+            parser.error("--chat 不能与 --prompt 同时使用")
+        if args.image is not None:
+            parser.error("--chat 不能与 --image 同时使用")
+        if args.benchmark is not None:
+            parser.error("--chat 不能与 --benchmark 同时使用")
+        if args.device == "meta":
+            parser.error("--chat 不能与 --device meta 同时使用")
+        if args.max_context_tokens is None:
+            args.max_context_tokens = 2048
+        if args.max_context_tokens <= 0 or args.max_new_tokens <= 0:
+            parser.error("聊天上下文长度和生成长度必须大于零")
+    elif args.system is not None or args.max_context_tokens is not None:
+        parser.error("--system 和 --max-context-tokens 只能与 --chat 同时使用")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="运行 Qwen4 纯文本或单图加文本示例")
     parser.add_argument("--device", help="例如 cpu、mps、cuda:0 或 meta")
@@ -92,16 +153,27 @@ def main() -> None:
     parser.add_argument("--prompt", help="输入原始提示词，未指定模型目录时使用随机小模型")
     parser.add_argument("--image", help="配合 --prompt 使用的本地图片路径，需要 Pillow")
     parser.add_argument("--max-new-tokens", type=int, default=16, help="最多生成的 token 数")
+    parser.add_argument("--chat", action="store_true", help="启动纯文本多轮对话")
+    parser.add_argument("--system", help="聊天系统提示")
+    parser.add_argument("--max-context-tokens", type=int, help="聊天上下文 token 上限（默认 2048）")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--mtp", action="store_true", help="开启 MTP 推测解码")
     mode.add_argument("--benchmark", type=int, metavar="轮数", help="交替测速并核对两种解码结果")
     args = parser.parse_args()
+    _validate_args(parser, args)
     torch.manual_seed(0)
     if args.image is not None and args.prompt is None:
         parser.error("--image 需要同时提供 --prompt")
     if args.benchmark is not None and args.benchmark < 1:
         parser.error("测速轮数必须大于零")
     try:
+        if args.chat:
+            runtime = _runtime(args)
+            session = ChatSession(
+                runtime, system=args.system, max_context_tokens=args.max_context_tokens,
+            )
+            _chat_loop(session, max_new_tokens=args.max_new_tokens, use_mtp=args.mtp)
+            return
         if args.prompt is None:
             if args.mtp or args.benchmark:
                 parser.error("推测解码和测速需要 --prompt")

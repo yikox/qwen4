@@ -11,6 +11,7 @@ from qwen4.blocks.gated_deltanet import GatedDeltaNet
 from qwen4.blocks.gated_residual import GatedResidualWrapper
 from qwen4.blocks.moe import Qwen4MoE
 from qwen4.blocks.ngram import Layer2NgramEmbedding
+from qwen4.blocks.qsa import QwenSparseAttention
 
 
 class BlockRegressionTests(unittest.TestCase):
@@ -67,6 +68,23 @@ class BlockRegressionTests(unittest.TestCase):
         with torch.no_grad():
             y1, y2 = model(x), model(changed)
         torch.testing.assert_close(y1[:, :4], y2[:, :4])
+
+    def test_qsa_near_ties_prefer_earlier_complete_blocks_at_cutoff(self):
+        cfg = Qwen4Config(d_model=8, qsa_block_size=1, qsa_top_k_blocks=2, qsa_idx_dim=1, qsa_idx_heads=1)
+        model = QwenSparseAttention(cfg)
+        with torch.no_grad():
+            model.idx_wq.weight.zero_()
+            model.idx_wk.weight.zero_()
+            model.idx_wq.weight[0, 0] = 1
+            model.idx_wk.weight[0, 1] = 1
+        x = torch.zeros(1, 5, cfg.d_model)
+        x[0, :, 0] = 1
+        x[0, :, 1] = torch.tensor([0.3, 0.3 + 1e-7, 0.3, 0.6, 0.1])
+        mask = model._build_sparse_mask(x)[0, 0]
+        self.assertEqual(mask[0].tolist(), [True, False, False, False, False])
+        self.assertEqual(mask[-1].tolist(), [True, False, False, True, True])
+        x[0, 1, 1] = 0.31
+        self.assertEqual(model._build_sparse_mask(x)[0, 0, -1].tolist(), [False, True, False, True, True])
 
 
 if __name__ == "__main__":

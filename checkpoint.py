@@ -7,7 +7,7 @@ import torch
 from .config import Qwen4Config, Qwen4MoeConfig
 from .model.causal_lm import Qwen4ForCausalLM
 from .model.conditional_generation import Qwen4MoeForConditionalGeneration
-from .weights import load_weights
+from .weights import check_headers, checkpoint_files, load_weights
 
 
 def load_checkpoint(
@@ -28,15 +28,18 @@ def load_checkpoint(
     ))
     if not has_weights and (require_weights or any(directory.glob("*.safetensors"))):
         raise FileNotFoundError("缺少 model.safetensors 或 model.safetensors.index.json")
-    if has_weights and config.get("model_type") == "qwen4_moe":
-        from .official import load_official
-        return load_official(directory, target, dtype)
-
     init_device = "meta" if has_weights else target
-    if config.get("vision_config") and not config.get("language_model_only", False):
-        model = Qwen4MoeForConditionalGeneration(config, device=init_device)
-    else:
-        model = Qwen4ForCausalLM(Qwen4Config.from_mapping(config), device=init_device)
-    if has_weights and target.type != "meta":
-        return load_weights(model, directory, device=target, dtype=dtype).eval()
-    return model.to(dtype=dtype) if dtype is not None else model
+    try:
+        if config.get("vision_config") and not config.get("language_model_only", False):
+            model = Qwen4MoeForConditionalGeneration(config, device=init_device)
+        else:
+            model = Qwen4ForCausalLM(Qwen4Config.from_mapping(config), device=init_device)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"配置无法映射到自研模型，{exc}") from exc
+    if not has_weights:
+        return model.to(dtype=dtype) if dtype is not None else model
+    if target.type == "meta":
+        files = checkpoint_files(directory)
+        check_headers(files, {key: tuple(value.shape) for key, value in model.state_dict().items()})
+        return model.eval()
+    return load_weights(model, directory, device=target, dtype=dtype).eval()

@@ -3,6 +3,4 @@ torch>=2.6
 safetensors>=0.8
 tiktoken>=0.9
 tokenizers>=0.22
-transformers==5.27.1
-accelerate>=1.10
 Pillow>=10

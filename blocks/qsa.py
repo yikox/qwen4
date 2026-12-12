@@ -53,12 +53,16 @@ class QwenSparseAttention(nn.Module):
         queries = self.idx_wq(x).reshape(batch, length, self.idx_heads, self.idx_dim)
         scores = torch.einsum("bthd,bnd,h->btn", queries, keys, self.idx_head_weights)
 
-        # 先屏蔽未来块。早期查询的完整块不足 K 个，去掉 topk 为凑数选到的无效块。
+        # 重复的聊天模板可能产生近乎同分的块。分段前向的浮点舍入不能决定选哪个块。
+        # 在第 K 名的分数附近按块位置从早到晚补足名额，且只考虑已完成的因果前缀。
         block_ends = (torch.arange(blocks, device=x.device) + 1) * self.block_size - 1
         complete = block_ends[None, :] <= pos[:, None]
-        indices = scores.masked_fill(~complete, -torch.inf).topk(self.top_k_blocks, dim=-1).indices
-        selected = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, indices, True)
-        selected &= complete
+        scores = scores.masked_fill(~complete, -torch.inf)
+        cutoff = scores.topk(self.top_k_blocks, dim=-1).values[..., -1:]
+        tied = torch.isclose(scores, cutoff, rtol=1e-5, atol=1e-6) & complete
+        selected = (scores > cutoff) & ~tied
+        remaining = self.top_k_blocks - selected.sum(dim=-1, keepdim=True)
+        selected |= tied & (tied.cumsum(dim=-1, dtype=torch.int32) <= remaining)
         visible = torch.zeros((batch, length, total), dtype=torch.bool, device=x.device)
         visible[:, :, : blocks * self.block_size] = selected.repeat_interleave(self.block_size, dim=-1)
 

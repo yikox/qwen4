@@ -89,6 +89,25 @@ class CheckpointTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "重复"):
             load_checkpoint(self.root)
 
+    def test_qwen4_moe_model_type_does_not_block_native_checkpoint(self):
+        config = Qwen4Config(vocab_size=32, d_model=32, num_layers=2)
+        model = Qwen4ForCausalLM(config).eval()
+        native_config = {"model_type": "qwen4_moe", **asdict(config)}
+        self.save(native_config, model.state_dict())
+        loaded = load_checkpoint(self.root, require_weights=True)
+        tokens = torch.tensor([[1, 3, 5]])
+        torch.testing.assert_close(loaded(tokens), model(tokens), rtol=0, atol=0)
+
+    def test_transformers_named_weights_fail_clearly_before_materialization(self):
+        config = Qwen4Config(vocab_size=32, d_model=32, num_layers=2)
+        native = Qwen4ForCausalLM(config)
+        self.save(asdict(config), {
+            "model.language_model.embed_tokens.weight": native.embed_tokens.weight.detach().clone(),
+        })
+        for device in ("cpu", "meta"):
+            with self.subTest(device=device), self.assertRaisesRegex(ValueError, "权重与自研模型的参数名不匹配"):
+                load_checkpoint(self.root, device=device, require_weights=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -85,7 +85,8 @@ class Qwen4Config:
     def from_text_config(cls, text: "Qwen4MoeTextConfig") -> "Qwen4Config":
         """纯文本和图文模型共用同一套教学字段与原始字段映射。"""
         if "hidden_size" not in text:
-            return cls(**text)
+            metadata = {"model_type", "architectures", "transformers_version"}
+            return cls(**{key: value for key, value in text.items() if key not in metadata})
         rope = text.rope_parameters
         block_size = text.indexer_compress_ratio
         if block_size <= 0 or text.indexer_budget % block_size:

@@ -1,4 +1,4 @@
-"""教学字符词表和本地 Qwen4 分词器。"""
+"""教学字符词表、UTF-8 字节词表和本地 Qwen4 分词器。"""
 
 import base64
 import json
@@ -14,6 +14,20 @@ class Tokenizer(Protocol):
     def encode(self, text: str) -> list[int]: ...
 
     def decode(self, token_ids: list[int]) -> str: ...
+
+
+class ByteTokenizer:
+    """交互演示使用固定的 UTF-8 字节表，后续输入新字符也无需改变模型词表。"""
+
+    eos_token_id = 0
+    vocab_size = 257
+
+    def encode(self, text: str) -> list[int]:
+        return [byte + 1 for byte in text.encode("utf-8")]
+
+    def decode(self, token_ids: list[int]) -> str:
+        data = bytes(token - 1 for token in token_ids if token != self.eos_token_id)
+        return data.decode("utf-8", errors="replace")
 
 
 class DemoTokenizer:

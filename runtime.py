@@ -6,7 +6,6 @@ import torch
 from torch import Tensor
 
 from .cache import Qwen4Cache
-from .config import Qwen4MoeVisionConfig
 from .image_processor import ImageInput, Qwen4ImageProcessor
 from .model.conditional_generation import Qwen4MoeForConditionalGeneration
 from .tokenizer import Tokenizer
@@ -30,44 +29,38 @@ class Qwen4Runtime:
     def __init__(self, model: torch.nn.Module, tokenizer: Tokenizer) -> None:
         self.model = model.eval()
         self.tokenizer = tokenizer
-        self._official = getattr(getattr(model, "config", None), "model_type", None) == "qwen4_moe"
         self.image_processor = None
-        if self._official:
-            vision = Qwen4MoeVisionConfig(model.config.vision_config.to_dict())
-            self.image_processor = Qwen4ImageProcessor(vision)
-        elif isinstance(model, Qwen4MoeForConditionalGeneration):
+        if isinstance(model, Qwen4MoeForConditionalGeneration):
             self.image_processor = Qwen4ImageProcessor(model.cfg.vision_config)
+
+    def _input_tensor(self, prompt_ids: list[int]) -> Tensor:
+        # 每次读取模型当前的设备和精度，兼容构造 Runtime 后再移动模型。
+        embedding = self.model.embed_tokens.weight
+        if embedding.is_meta:
+            raise RuntimeError("meta 模型仅用于检查结构，无法生成文本")
+        if not prompt_ids:
+            raise ValueError("提示词编码后至少需要一个 token")
+        if any(not 0 <= token_id < embedding.size(0) for token_id in prompt_ids):
+            raise ValueError("提示词的 token ID 超出模型词表，请检查分词器是否与模型匹配")
+        return torch.tensor([prompt_ids], dtype=torch.long, device=embedding.device)
 
     @torch.no_grad()
     def prepare_inputs(
         self, prompt: str, image: ImageInput | None = None
     ) -> tuple[Tensor, Tensor | None]:
         """返回文本 ID [1,T] 和可选的图像像素 [1,C,H,W]，不执行模型前向。"""
-        # 每次读取模型当前的设备和精度，兼容构造 Runtime 后再移动模型。
-        embedding = (self.model.get_input_embeddings() if self._official else self.model.embed_tokens).weight
-        if embedding.is_meta:
-            raise RuntimeError("meta 模型仅用于检查结构，无法生成文本")
-
-        prompt_ids = self.tokenizer.encode(prompt)
-        if not prompt_ids:
-            raise ValueError("提示词编码后至少需要一个 token")
-        if any(not 0 <= token_id < embedding.size(0) for token_id in prompt_ids):
-            raise ValueError("提示词的 token ID 超出模型词表，请检查分词器是否与模型匹配")
-
-        input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=embedding.device)
+        input_ids = self._input_tensor(self.tokenizer.encode(prompt))
         if image is None:
             return input_ids, None
         if self.image_processor is None:
             raise ValueError("图片输入需要 Qwen4MoeForConditionalGeneration 图文模型")
-        return input_ids, self.image_processor(image).to(embedding)
+        return input_ids, self.image_processor(image).to(self.model.embed_tokens.weight)
 
     @torch.inference_mode()
     def prefill(
         self, input_ids: Tensor, cache: Qwen4Cache, *, pixel_values: Tensor | None = None
     ) -> Tensor:
         """处理已准备好的提示张量，建立缓存并返回首个新 token 的分数 [B,V]。"""
-        if self._official:
-            raise ValueError("官方模型的缓存由 Transformers 管理，请使用 generate")
         if cache.seq_len:
             raise ValueError("prefill 需要一份空缓存")
         if pixel_values is None:
@@ -88,8 +81,6 @@ class Qwen4Runtime:
     @torch.inference_mode()
     def decode(self, token: Tensor, cache: Qwen4Cache) -> Tensor:
         """只处理上次选出的一个 token [B,1]，更新缓存并返回下一步分数 [B,V]。"""
-        if self._official:
-            raise ValueError("官方模型的缓存由 Transformers 管理，请使用 generate")
         if not cache.seq_len:
             raise ValueError("decode 前需要先调用 prefill")
         if token.ndim != 2 or token.size(1) != 1:
@@ -143,33 +134,40 @@ class Qwen4Runtime:
             return []
 
         ids, pixels = self.prepare_inputs(prompt, image)
-        stop_ids = self._stop_ids(self.tokenizer)
-        if self._official:
-            from .official import generate_official
-            generated = generate_official(self.model, ids, pixels, stop_ids, max_new_tokens, use_mtp, stats)
-        else:
-            counts = stats if stats is not None else GenerationStats()
-            generated = self._generate_ids(ids, pixels, stop_ids, max_new_tokens, use_mtp, counts)
-            counts.generated_tokens = len(generated)
+        counts = stats if stats is not None else GenerationStats()
+        generated = self._generate_ids(ids, pixels, max_new_tokens, use_mtp, counts, cache=Qwen4Cache())
+        counts.generated_tokens = len(generated)
         return generated
 
+    @torch.inference_mode()
     def _generate_ids(
-        self, ids: Tensor, pixels: Tensor | None, stop_ids: set[int], limit: int,
-        use_mtp: bool, stats: GenerationStats,
+        self, ids: Tensor, pixels: Tensor | None, limit: int, use_mtp: bool, stats: GenerationStats,
+        *, cache: Qwen4Cache, stop_sequence: list[int] | None = None,
     ) -> list[int]:
-        cache = Qwen4Cache()
-        generated = []
+        """从缓存之后的新增输入继续生成。末尾已选出但未前向的 token 不计入缓存。"""
+        stop_ids = self._stop_ids(self.tokenizer)
+        generated: list[int] = []
+
+        def finished(token_id: int) -> bool:
+            if token_id in stop_ids:
+                return True
+            generated.append(token_id)
+            if stop_sequence and generated[-len(stop_sequence):] == stop_sequence:
+                del generated[-len(stop_sequence):]
+                return True
+            return False
+
         if use_mtp and limit > 2:
             logits, draft_logits = self._mtp_last(ids, cache, pixels)
+        elif cache.seq_len:
+            logits = self.model(ids, cache=cache, last_logits_only=True)[:, -1, :]
         else:
             logits = self.prefill(ids, cache, pixel_values=pixels)
         stats.model_calls += 1
         while len(generated) < limit:
             token = self.sample(self._mask_visual(logits))
-            token_id = token.item()
-            if token_id in stop_ids:
+            if finished(token.item()):
                 break
-            generated.append(token_id)
             remaining = limit - len(generated)
             if not remaining:
                 break
@@ -189,12 +187,12 @@ class Qwen4Runtime:
             accepted = torch.equal(verified, draft)
             if accepted:
                 stats.accepted_tokens += 1
-            else:
+            stopped = finished(verified.item())
+            if not accepted or stopped:
+                # 结束符不属于回复正文。下一轮只续写已确认的正文和模板分隔符。
                 cache.rollback(point)
-            verified_id = verified.item()
-            if verified_id in stop_ids:
+            if stopped:
                 break
-            generated.append(verified_id)
             if accepted:
                 logits, draft_logits = scores[:, 1], next_draft[:, -1]
             else:
