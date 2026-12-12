@@ -1,0 +1,17 @@
+# Python 环境和本地缓存
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ipynb_checkpoints/
+.DS_Store
+
+# 本地 Colab 挂载实验
+/test/test.ipynb
+
+# 本地模型权重
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+pytorch_model*.bin
