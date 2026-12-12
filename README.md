@@ -1,6 +1,6 @@
 # 用 PyTorch 跑通 Qwen4 文本和单图推理
 
-默认示例用随机初始化的四层小模型完成一次文本前向和一次 MTP 草拟。也可以传入一张图片和一句提示词，观察视觉特征如何参与文本生成。示例无需下载权重，随机模型的回答没有可靠语义。
+默认示例用随机初始化的四层教学模型完成文本前向和 MTP 草拟，也能演示单图输入。随机权重的回答没有可靠语义。已有本地权重时，可以加载教学模型的 Safetensors，或通过 Transformers 使用官方 Qwen4-MoE。两种模型都支持贪心生成和可选的 MTP 推测解码。
 
 ## 运行示例
 
@@ -22,6 +22,45 @@ MTP 草拟输出 [2, 1, 1024]
 
 在支持 Apple GPU 的 Mac 上可运行 `python3 -m qwen4 --device mps`。在 CUDA 环境中用 `--device cuda:0` 指定第一张显卡。`--device meta` 只显示设备和参数量。
 
+## 加载本地分词器与权重
+
+默认教学示例只依赖 PyTorch。以下命令在包含 `qwen4/` 的上级目录运行，适用于已准备好模型文件的环境。官方模型依赖按已适配的 Transformers 版本安装。
+
+```bash
+python3 -m pip install -r qwen4/requirements-pretrained.txt
+python3 -m qwen4 --model-dir /path/to/Qwen4-35B-A3B --device meta
+python3 -m qwen4 --model-dir /path/to/Qwen4-35B-A3B --device cuda:0 --prompt "你好" --max-new-tokens 32
+```
+
+[官方 Qwen4-35B-A3B 仓库](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/main)的浮点权重约 114 GB。运行前请确认目标设备能容纳参数、推理缓存和临时张量。只核对官方结构时，提供 `config.json` 和 `model.safetensors.index.json` 即可，`--device meta` 不读取分片数据。它会比对索引键、PLE 的分表条目和单层 MTP 参数名。参数量显示主模型的参数，官方 MTP 头在启用时单独加载。
+
+- **分词器**优先使用官方 `tiktoken.model` 和 `tokenizer_config.json`，也接受 `tokenizer-compat/tokenizer.json` 或根目录的 `tokenizer.json`。结束符优先取 `generation_config.json` 中的 `eos_token_id`。输入按原始文本编码，不自动套用聊天模板，也不执行模型目录里的 Python 脚本。
+- **教学权重**使用项目自身的 `state_dict` 名称和形状。模型目录需要 `config.json`，以及 `model.safetensors` 或索引和对应的全部分片。加载前核对分片与张量，缺少、多余或形状不符均会报错。
+- **官方权重**由配置中的 `model_type=qwen4_moe` 识别。官方参数使用 Transformers 原生架构，保留独立的 MTP、分片 PLE、门控残差和视觉层。当前适配浮点权重和单层 MTP。量化权重不在此路径的支持范围内。
+
+```python
+from qwen4 import GenerationStats, Qwen4Runtime, load_checkpoint, load_tokenizer
+
+directory = "/path/to/Qwen4-35B-A3B"
+tokenizer = load_tokenizer(directory)
+model = load_checkpoint(directory, device="cuda:0", require_weights=True)
+runtime = Qwen4Runtime(model, tokenizer)
+stats = GenerationStats()
+ids = runtime.generate_ids("你好", max_new_tokens=32, use_mtp=True, stats=stats)
+print(tokenizer.decode(ids), stats.acceptance_rate)
+```
+
+## MTP 推测解码与测速
+
+```bash
+python3 -m qwen4 --prompt "你好" --mtp --max-new-tokens 16
+python3 -m qwen4 --prompt "你好" --benchmark 5 --max-new-tokens 32
+```
+
+默认仍用贪心解码。教学模型开启 `--mtp` 后，MTP 以主干选出的 token 为条件，额外草拟一个候选。主干一次计算两个位置。如果候选与主干贪心选择一致，就保留两个位置。拒绝时恢复 QSA 的有效长度和尾块、GDN 的递推与卷积状态，以及 N-gram 历史，将已确定的主 token 和主干纠正后的 token 一起写入缓存，避免重复草拟。单图在一次请求中只编码一次。官方路径使用 Transformers 自带的 MTP 头和缓存管理。
+
+`--benchmark 5` 预热后交替运行五轮，逐个比较两种解码返回的 token ID。输出不一致会中止。报告包含输入预处理和生成的耗时中位数、每秒新增 token 数、主模型前向次数和草稿接受率。模型构造与权重加载不计入主模型计时，官方后端在生成调用内按需加载 MTP 头的开销会计入。相对速度为贪心耗时除以 MTP 耗时，小于 1 表示变慢。随机小模型通常接受率较低，无法用来推断预训练 35B 的加速效果。
+
 ## 用 Runtime 生成文本
 
 在上级目录运行以下命令。演示按字符构建小词表，模型权重随机初始化，输出只用来验证生成流程。
@@ -39,7 +78,7 @@ runtime = Qwen4Runtime(model, tokenizer)
 print(runtime.generate("你好", max_new_tokens=8))
 ```
 
-[Runtime](runtime.py) 的 `generate` 每次处理一条提示词，并为这次请求新建一份 [Qwen4Cache](cache.py)。它只返回新增文本，遇到结束符或达到长度上限就停止。
+[Runtime](runtime.py) 的 `generate` 每次处理一条提示词。教学模型为每次请求新建一份 [Qwen4Cache](cache.py)，以下分步接口用于教学模型。官方模型直接使用 `generate` 或 `generate_ids`。两者分别返回新增文本和新增 ID，遇到结束符或达到长度上限就停止。
 
 1. `prepare_inputs` 统一完成提示词分词和可选的图片预处理，返回模型所在设备上的 `input_ids` 和 `pixel_values`。纯文本请求的 `pixel_values` 为 `None`。
 2. `prefill` 将准备好的张量一次送入模型，填充各层缓存。输出头只为最后一个位置计算分数 `[B, V]`，用来预测首个新 token。
@@ -128,9 +167,9 @@ logits, draft = model(tokens, run_mtp=True)
 
 目录中已有小模型的 `config.json` 时，用 `model = load_checkpoint("模型目录", device=device)` 替换上面的模型构造语句。教学配置可以只写 `{"num_layers": 8}`，其他参数沿用 [Qwen4Config](config.py) 的默认值。
 
-当 `config.json` 提供非空的 `vision_config` 且 `language_model_only` 未设为真时，`load_checkpoint` 构造图文模型。它使用 `text_config`、`vision_config` 和词表内的 `image_token_id`，支持配置一对 `vision_start_token_id` 和 `vision_end_token_id`。纯文本配置、空视觉配置或 `language_model_only=true` 继续使用文本模型。
+对教学模型，当 `config.json` 提供非空的 `vision_config` 且 `language_model_only` 未设为真时，`load_checkpoint` 构造图文模型。它使用 `text_config`、`vision_config` 和词表内的 `image_token_id`，支持配置一对 `vision_start_token_id` 和 `vision_end_token_id`。纯文本配置、空视觉配置或 `language_model_only=true` 继续使用文本模型。
 
-**使用 35B 配置时请留意内存。** `load_checkpoint` 仅读取配置，不加载预训练权重，但仍会在所选设备上分配参数。仅查看结构时请显式调用 `load_checkpoint("模型目录", device="meta")`。此时可以检查参数形状，不能直接执行前向。
+**使用 35B 配置时请留意内存。** 只有配置文件时，`load_checkpoint` 保留按配置随机初始化教学模型的旧行为。推理时建议传入 `require_weights=True` 防止误用随机权重。仅查看结构时显式指定 `device="meta"`，此时不能执行前向。
 
 ## 跟读源码和验证
 

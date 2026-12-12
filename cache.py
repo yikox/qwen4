@@ -24,6 +24,12 @@ class _SequenceBuffer:
         self.storage: Tensor | None = None
         self.length = 0
 
+    def truncate(self, length: int) -> Tensor | None:
+        if not 0 <= length <= self.length:
+            raise ValueError("只能将缓存回滚到已有的前缀")
+        self.length = length
+        return None if self.storage is None else self.storage[..., :length, :]
+
     @torch.no_grad()
     def append(self, chunk: Tensor) -> Tensor:
         end = self.length + chunk.size(-2)
@@ -75,6 +81,19 @@ class KVCache:
             new_keys = projected[:, :end].reshape(batch, blocks, block_size, dim).mean(dim=2)
             self.block_keys = self._blocks.append(new_keys)
 
+    def checkpoint(self) -> tuple[int, int, Tensor | None]:
+        return self.length, self._blocks.length, self.tail_keys
+
+    def rollback(self, point: tuple[int, int, Tensor | None]) -> None:
+        length, blocks, tail = point
+        self.keys = self._keys.truncate(length)
+        self.values = self._values.truncate(length)
+        self.block_keys = self._blocks.truncate(blocks)
+        self.tail_keys = tail
+
+
+_CachePoint = tuple[int, int | None, Tensor | None, dict[int, tuple], dict[int, tuple]]
+
 
 @dataclass
 class Qwen4Cache:
@@ -85,3 +104,23 @@ class Qwen4Cache:
     gdn: dict[int, GDNCache] = field(default_factory=lambda: defaultdict(GDNCache))
     qsa: dict[int, KVCache] = field(default_factory=lambda: defaultdict(KVCache))
     ngram_history: Tensor | None = None
+
+    def checkpoint(self) -> _CachePoint:
+        """保存轻量推测解码检查点；GDN/N-gram 保存旧状态引用，QSA 仅保存长度与尾块。"""
+        gdn = {i: (c.state, c.conv_q, c.conv_k, c.conv_v) for i, c in self.gdn.items()}
+        qsa = {i: c.checkpoint() for i, c in self.qsa.items()}
+        return self.seq_len, self.batch_size, self.ngram_history, gdn, qsa
+
+    def rollback(self, point: _CachePoint) -> None:
+        seq_len, batch_size, ngram, gdn, qsa = point
+        for i in list(self.gdn):
+            if i in gdn:
+                self.gdn[i].state, self.gdn[i].conv_q, self.gdn[i].conv_k, self.gdn[i].conv_v = gdn[i]
+            else:
+                del self.gdn[i]
+        for i in list(self.qsa):
+            if i in qsa:
+                self.qsa[i].rollback(qsa[i])
+            else:
+                del self.qsa[i]
+        self.seq_len, self.batch_size, self.ngram_history = seq_len, batch_size, ngram

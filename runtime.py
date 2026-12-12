@@ -1,23 +1,41 @@
 """单条文本或单图加文本的自回归推理。"""
 
+from dataclasses import dataclass
+
 import torch
 from torch import Tensor
 
 from .cache import Qwen4Cache
+from .config import Qwen4MoeVisionConfig
 from .image_processor import ImageInput, Qwen4ImageProcessor
-from .model.causal_lm import Qwen4ForCausalLM
 from .model.conditional_generation import Qwen4MoeForConditionalGeneration
 from .tokenizer import Tokenizer
+
+
+@dataclass
+class GenerationStats:
+    generated_tokens: int = 0
+    drafted_tokens: int = 0
+    accepted_tokens: int = 0
+    model_calls: int = 0
+
+    @property
+    def acceptance_rate(self) -> float:
+        return self.accepted_tokens / self.drafted_tokens if self.drafted_tokens else 0.0
 
 
 class Qwen4Runtime:
     """把文本编码、模型前向、贪心选词和解码串成一次生成。"""
 
-    def __init__(self, model: Qwen4ForCausalLM | Qwen4MoeForConditionalGeneration, tokenizer: Tokenizer) -> None:
+    def __init__(self, model: torch.nn.Module, tokenizer: Tokenizer) -> None:
         self.model = model.eval()
         self.tokenizer = tokenizer
+        self._official = getattr(getattr(model, "config", None), "model_type", None) == "qwen4_moe"
         self.image_processor = None
-        if isinstance(model, Qwen4MoeForConditionalGeneration):
+        if self._official:
+            vision = Qwen4MoeVisionConfig(model.config.vision_config.to_dict())
+            self.image_processor = Qwen4ImageProcessor(vision)
+        elif isinstance(model, Qwen4MoeForConditionalGeneration):
             self.image_processor = Qwen4ImageProcessor(model.cfg.vision_config)
 
     @torch.no_grad()
@@ -26,7 +44,7 @@ class Qwen4Runtime:
     ) -> tuple[Tensor, Tensor | None]:
         """返回文本 ID [1,T] 和可选的图像像素 [1,C,H,W]，不执行模型前向。"""
         # 每次读取模型当前的设备和精度，兼容构造 Runtime 后再移动模型。
-        embedding = self.model.embed_tokens.weight
+        embedding = (self.model.get_input_embeddings() if self._official else self.model.embed_tokens).weight
         if embedding.is_meta:
             raise RuntimeError("meta 模型仅用于检查结构，无法生成文本")
 
@@ -48,6 +66,8 @@ class Qwen4Runtime:
         self, input_ids: Tensor, cache: Qwen4Cache, *, pixel_values: Tensor | None = None
     ) -> Tensor:
         """处理已准备好的提示张量，建立缓存并返回首个新 token 的分数 [B,V]。"""
+        if self._official:
+            raise ValueError("官方模型的缓存由 Transformers 管理，请使用 generate")
         if cache.seq_len:
             raise ValueError("prefill 需要一份空缓存")
         if pixel_values is None:
@@ -68,6 +88,8 @@ class Qwen4Runtime:
     @torch.inference_mode()
     def decode(self, token: Tensor, cache: Qwen4Cache) -> Tensor:
         """只处理上次选出的一个 token [B,1]，更新缓存并返回下一步分数 [B,V]。"""
+        if self._official:
+            raise ValueError("官方模型的缓存由 Transformers 管理，请使用 generate")
         if not cache.seq_len:
             raise ValueError("decode 前需要先调用 prefill")
         if token.ndim != 2 or token.size(1) != 1:
@@ -79,32 +101,106 @@ class Qwen4Runtime:
         """对 [B,V] 做贪心选择，保留长度维，返回 [B,1]。"""
         return logits.argmax(dim=-1, keepdim=True)
 
+    @staticmethod
+    def _stop_ids(tokenizer: Tokenizer) -> set[int]:
+        eos = getattr(tokenizer, "eos_token_id", None)
+        return {eos} if isinstance(eos, int) else set(eos or ())
+
+    def _mask_visual(self, scores: Tensor) -> Tensor:
+        if self.image_processor is not None:
+            scores[:, list(self.model.visual_token_ids)] = -torch.inf
+        return scores
+
+    def _mtp_last(
+        self, input_ids: Tensor, cache: Qwen4Cache, pixel_values: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
+        kwargs = {"cache": cache, "last_logits_only": True, "run_mtp": True}
+        if pixel_values is not None:
+            kwargs["pixel_values"] = pixel_values
+        logits, draft = self.model(input_ids, **kwargs)
+        return logits[:, -1, :], draft[:, -1, :]
+
     @torch.inference_mode()
-    def generate(self, prompt: str, max_new_tokens: int = 128, *, image: ImageInput | None = None) -> str:
-        """图片可为文件路径、PIL 图片或 [C,H,W] 张量。仅返回新增文本。"""
+    def generate(
+        self, prompt: str, max_new_tokens: int = 128, *, image: ImageInput | None = None,
+        use_mtp: bool = False, stats: GenerationStats | None = None,
+    ) -> str:
+        """返回新增文本。启用 MTP 后仍由主干贪心结果决定每个 token。"""
+        generated = self.generate_ids(prompt, max_new_tokens, image=image, use_mtp=use_mtp, stats=stats)
+        return self.tokenizer.decode(generated) if generated else ""
+
+    @torch.inference_mode()
+    def generate_ids(
+        self, prompt: str, max_new_tokens: int = 128, *, image: ImageInput | None = None,
+        use_mtp: bool = False, stats: GenerationStats | None = None,
+    ) -> list[int]:
+        """只返回新 token 的 ID，便于精确对比贪心与推测解码。"""
         if max_new_tokens < 0:
             raise ValueError("max_new_tokens 不能为负数")
+        if stats is not None:
+            stats.generated_tokens = stats.drafted_tokens = stats.accepted_tokens = stats.model_calls = 0
         if max_new_tokens == 0:
-            return ""
+            return []
 
-        input_ids, pixel_values = self.prepare_inputs(prompt, image)
-        eos = getattr(self.tokenizer, "eos_token_id", None)
-        stop_ids = {eos} if isinstance(eos, int) else set(eos or ())
-        generated: list[int] = []
+        ids, pixels = self.prepare_inputs(prompt, image)
+        stop_ids = self._stop_ids(self.tokenizer)
+        if self._official:
+            from .official import generate_official
+            generated = generate_official(self.model, ids, pixels, stop_ids, max_new_tokens, use_mtp, stats)
+        else:
+            counts = stats if stats is not None else GenerationStats()
+            generated = self._generate_ids(ids, pixels, stop_ids, max_new_tokens, use_mtp, counts)
+            counts.generated_tokens = len(generated)
+        return generated
 
+    def _generate_ids(
+        self, ids: Tensor, pixels: Tensor | None, stop_ids: set[int], limit: int,
+        use_mtp: bool, stats: GenerationStats,
+    ) -> list[int]:
         cache = Qwen4Cache()
-        logits = self.prefill(input_ids, cache, pixel_values=pixel_values)
-        for step in range(max_new_tokens):
-            if self.image_processor is not None:
-                # 图像占位和边界标记只供输入使用，避免演示分词器收到词表外的 ID。
-                logits[:, self.model.visual_token_ids] = -torch.inf
-            next_token = self.sample(logits)
-            token_id = next_token.item()
+        generated = []
+        if use_mtp and limit > 2:
+            logits, draft_logits = self._mtp_last(ids, cache, pixels)
+        else:
+            logits = self.prefill(ids, cache, pixel_values=pixels)
+        stats.model_calls += 1
+        while len(generated) < limit:
+            token = self.sample(self._mask_visual(logits))
+            token_id = token.item()
             if token_id in stop_ids:
                 break
             generated.append(token_id)
-            if step + 1 < max_new_tokens:
-                logits = self.decode(next_token, cache)
+            remaining = limit - len(generated)
+            if not remaining:
+                break
+            if not use_mtp or remaining == 1:
+                logits = self.decode(token, cache)
+                stats.model_calls += 1
+                continue
 
-        # 整段解码，避免把一个字符对应的多个 token 拆开处理。
-        return self.tokenizer.decode(generated) if generated else ""
+            # 一次计算两个位置，首位置验证草稿，末位置给出接受后的下一步。
+            point = cache.checkpoint()
+            draft = self.sample(self._mask_visual(draft_logits))
+            pair = torch.cat((token, draft), dim=1)
+            scores, next_draft = self.model(pair, run_mtp=True, cache=cache)
+            stats.model_calls += 1
+            stats.drafted_tokens += 1
+            verified = self.sample(self._mask_visual(scores[:, 0]))
+            accepted = torch.equal(verified, draft)
+            if accepted:
+                stats.accepted_tokens += 1
+            else:
+                cache.rollback(point)
+            verified_id = verified.item()
+            if verified_id in stop_ids:
+                break
+            generated.append(verified_id)
+            if accepted:
+                logits, draft_logits = scores[:, 1], next_draft[:, -1]
+            else:
+                # 即使草稿错误，主干也已经给出了正确的第二个 token。
+                # 一起提交两个已确定的位置，避免下一轮再次预测同一个 token。
+                correct_pair = torch.cat((token, verified), dim=1)
+                logits, draft_logits = self._mtp_last(correct_pair, cache)
+                stats.model_calls += 1
+        return generated

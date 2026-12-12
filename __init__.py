@@ -7,8 +7,8 @@ from .image_processor import Qwen4ImageProcessor
 from .model.causal_lm import Qwen4ForCausalLM
 from .model.conditional_generation import Qwen4MoeForConditionalGeneration
 from .model.vision import Qwen4VisionModel
-from .runtime import Qwen4Runtime
-from .tokenizer import DemoTokenizer, Tokenizer
+from .runtime import GenerationStats, Qwen4Runtime
+from .tokenizer import DemoTokenizer, Qwen4Tokenizer, Tokenizer, load_tokenizer
 
 __all__ = [
     "Qwen4Config",
@@ -18,6 +18,9 @@ __all__ = [
     "Qwen4VisionModel",
     "Qwen4ImageProcessor",
     "Qwen4Runtime",
+    "GenerationStats",
+    "Qwen4Tokenizer",
+    "load_tokenizer",
     "Tokenizer",
     "DemoTokenizer",
     "Qwen4MoeConfig",

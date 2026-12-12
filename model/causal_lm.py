@@ -76,6 +76,7 @@ class Qwen4ForCausalLM(nn.Module):
         last_logits_only: bool = False,
         inputs_embeds: Tensor | None = None,
         layer_additions: tuple[Tensor, ...] = (),
+        mtp_excluded_ids: tuple[int, ...] = (),
     ) -> Tensor | tuple[Tensor, Tensor]:
         """传入缓存时自动进入推理模式，只输入新增位置。last_logits_only 仅为末位置计算分数。"""
         if input_ids.ndim != 2 or input_ids.size(1) == 0:
@@ -105,6 +106,11 @@ class Qwen4ForCausalLM(nn.Module):
                 return logits
 
             # MTP 复用词嵌入和输出头，结合最后一个隐状态和主干预测，草拟再下一个 token。
-            next_token = logits[:, -1:].argmax(dim=-1)
+            next_scores = logits[:, -1:]
+            if mtp_excluded_ids:
+                # 图像占位符不参与生成，草稿应以实际选中的文本 token 为条件。
+                next_scores = next_scores.clone()
+                next_scores[..., list(mtp_excluded_ids)] = -torch.inf
+            next_token = next_scores.argmax(dim=-1)
             draft = self.mtp(hidden[:, -1:], self.embed_tokens(next_token))
             return logits, self.lm_head(draft)

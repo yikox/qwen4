@@ -74,7 +74,10 @@ class Qwen4MoeForConditionalGeneration(nn.Module):
     ) -> Tensor | tuple[Tensor, Tensor]:
         """pixel_values 为预处理后的 [B,C,H,W]。完整输出和缓存长度均包含图像位置。"""
         if pixel_values is None:
-            return self.language_model(input_ids, run_mtp, cache=cache, last_logits_only=last_logits_only)
+            return self.language_model(
+                input_ids, run_mtp, cache=cache, last_logits_only=last_logits_only,
+                mtp_excluded_ids=self.visual_token_ids,
+            )
         if cache is not None and cache.seq_len:
             raise ValueError("图片只能在首次 prefill 时传入，decode 直接复用缓存")
         if input_ids.ndim != 2 or not input_ids.size(1):
@@ -97,5 +100,5 @@ class Qwen4MoeForConditionalGeneration(nn.Module):
             )
             return self.language_model(
                 input_ids, run_mtp, cache=cache, last_logits_only=last_logits_only,
-                inputs_embeds=embeddings, layer_additions=additions,
+                inputs_embeds=embeddings, layer_additions=additions, mtp_excluded_ids=self.visual_token_ids,
             )
